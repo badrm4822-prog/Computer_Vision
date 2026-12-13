@@ -1,0 +1,39 @@
+name: Build Streamlit from notebook
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: book-ocr-build
+  cancel-in-progress: true
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Export marked cells to the streamlit branch
+        run: |
+          set -eu
+          jq -r '.cells[] | select(.cell_type=="code" and ((.metadata.tags // []) | index("app"))) | (.source | join("")), ""' PageLab.ipynb > "$RUNNER_TEMP/app.py"
+          grep -q '^def web_app()' "$RUNNER_TEMP/app.py"
+          echo 'web_app()' >> "$RUNNER_TEMP/app.py"
+          python -m py_compile "$RUNNER_TEMP/app.py"
+          source_commit=$(git rev-parse HEAD)
+          if git show-ref --verify --quiet refs/remotes/origin/streamlit; then
+            git switch -c streamlit origin/streamlit
+          else
+            git switch --orphan streamlit
+          fi
+          git restore --source="$source_commit" --worktree -- requirements.txt packages.txt raw DIBCO2009 scores.csv errors.csv
+          cp "$RUNNER_TEMP/app.py" app.py
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add app.py requirements.txt packages.txt raw DIBCO2009 scores.csv errors.csv
+          if ! git diff --cached --quiet; then
+            git commit -m "Build app from $source_commit"
+            git push origin HEAD:streamlit
+          fi
