@@ -99,6 +99,80 @@ def ink_f1(image, target):
     common = np.sum(ink & reference)
     return 2 * common / (ink.sum() + reference.sum())
 
+def find_page(gray):
+    # Find a large, bright four-sided page inside the photo.
+    h, w = gray.shape
+    small = cv2.resize(gray, None, fx=700/max(h,w), fy=700/max(h,w))
+    blur = cv2.GaussianBlur(small, (9, 9), 0)
+    _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return None
+    edge = max(contours, key=cv2.contourArea)
+    quad = cv2.approxPolyDP(edge, 0.025 * cv2.arcLength(edge, True), True)
+    fraction = cv2.contourArea(quad) / mask.size
+    if len(quad) != 4 or not cv2.isContourConvex(quad) or not 0.55 < fraction < 0.965:
+        return None
+    points = quad.reshape(4, 2)
+    start = np.argmin(points.sum(axis=1))
+    points = np.roll(points, -start, axis=0)
+    return points[[0,3,2,1]] / [mask.shape[1], mask.shape[0]]
+
+def deskew(gray):
+    # A horizontal line of text makes a strong peak in the row sums.
+    h, w = gray.shape
+    scale = min(1, 800 / max(h, w))
+    small = cv2.resize(gray, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    ink = cv2.adaptiveThreshold(small, 1, cv2.ADAPTIVE_THRESH_MEAN_C,
+                                cv2.THRESH_BINARY_INV, 31, 12)
+    rows, cols = ink.shape
+    ink[:rows//10] = 0
+    ink[-rows//10:] = 0
+    ink[:, :cols//10] = 0
+    ink[:, -cols//10:] = 0
+    best_score = 0
+    best_angle = 0
+    for angle in np.arange(-10, 10.1, 0.25):
+        matrix = cv2.getRotationMatrix2D((cols/2, rows/2), angle, 1)
+        test = cv2.warpAffine(ink, matrix, (cols, rows), flags=cv2.INTER_NEAREST)
+        score = np.mean(np.diff(test.sum(axis=1, dtype=float))**2)
+        if score > best_score:
+            best_angle, best_score = angle, score
+    if abs(best_angle) < 0.5 or abs(best_angle) == 10:
+        return gray, 0
+    rotated = Image.fromarray(gray).rotate(float(best_angle), resample=Image.Resampling.BICUBIC,
+                                           expand=True, fillcolor=255)
+    return np.array(rotated), float(best_angle)
+
+# Offsets from the center of each cropped spectrum.
+peaks = {"B0077": (374, 250), "B0085": (366, 236)}
+
+def filter_print(name, radius=6):
+    gray = cv2.imread("raw/texture/" + name + ".jpg", 0)
+    h, w = gray.shape
+    patch = gray[h//8:-h//8, w//8:-w//8]
+    spectrum = np.fft.fftshift(np.fft.fft2(patch))
+
+    h, w = patch.shape
+    y, x = np.ogrid[:h, :w]
+    dx, dy = peaks[name]
+    for sign in [-1, 1]:
+        col = w//2 + sign * dx
+        row = h//2 + sign * dy
+        distance = (x - col)**2 + (y - row)**2
+        spectrum *= 1 - np.exp(-distance / (2 * radius**2))
+
+    result = np.fft.ifft2(np.fft.ifftshift(spectrum)).real
+    return patch, np.clip(result.round(), 0, 255).astype("uint8")
+
+def peak_view(image, name):
+    dx, dy = peaks[name]
+    h, w = image.shape
+    x, y = w//2 - dx, h//2 - dy
+    power = np.abs(np.fft.fftshift(np.fft.fft2(image)))
+    return power[y-32:y+33, x-32:x+33]
+
 style = """
 <style>
 .stMainBlockContainer {max-width:1360px;padding:4rem 3vw 3rem}
@@ -184,19 +258,40 @@ def reader(st):
         language = st.selectbox("Text language", ["English","Arabic","English + Arabic"])
         lang = {"English":"eng","Arabic":"ara","English + Arabic":"eng+ara"}[language]
         preset = st.selectbox("Page filter", ["Book","Shadows","Adaptive","Grayscale"],
-                              index=int(photo), key="filter"+name)
+                              index=int(photo or file is not None), key="filter"+name)
+        options = ["Auto", "Off"]
+        if photo:
+            options.append("Sample corners")
+        choice = st.selectbox("Alignment", options, index=2 if photo else int(file is None), key="align"+name)
+        align = choice == "Sample corners"
         with st.expander("Fine adjustments"):
             frame = st.checkbox("Trim red book frame", value=name.startswith("B") and file is None, key="frame"+name)
-            align = st.checkbox("Use sample corners", value=True) if photo else False
-            crop = st.slider("Trim each edge (%)", 0, 15, 0 if file else 1, disabled=align or frame, key="crop"+name)
+            crop = st.slider("Trim each edge (%)", 0, 15, 0 if file or photo else 1, disabled=align or frame, key="crop"+name)
             turns = st.selectbox("Rotate left", [0,90,180,270], index=int(name=="linguistics_thesis_b.jpg"),key="turn"+name)
             tilt = st.slider("Fine rotation", -12.0, 12.0, 0.0, 0.25, key="tilt"+name)
             noise = st.selectbox("Smoothing", ["None","Gaussian","Median"], index=int(photo), key="noise"+name)
             amount = st.slider("Sharpening", 0.0, 1.5, 0.5, 0.1)
         run = st.button("Extract text", type="primary", icon=":material/document_scanner:", width="stretch")
 
-    stages = enhance(img, preset, frame, crop, noise, amount, name if align else "")
-    final = np.rot90(stages[-1], turns // 90).copy()
+    work = img
+    note = ""
+    if choice == "Auto":
+        gray = cv2.cvtColor(np.rot90(img, turns // 90).copy(), cv2.COLOR_RGB2GRAY)
+        if frame:
+            gray = np.rot90(img[:, :, 0], turns // 90).copy()
+        points = find_page(gray)
+        note = "No clear page outline. Kept the full view."
+        if points is not None:
+            gray = straighten(gray, points)
+            note = "Page corners detected."
+        gray, angle = deskew(gray)
+        note += f" Rotation {angle:+.2f}°. Choose Off if text is clipped."
+        work = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+
+    stages = enhance(work, preset, frame, crop, noise, amount, name if align else "")
+    final = stages[-1]
+    if choice != "Auto":
+        final = np.rot90(final, turns // 90).copy()
     if tilt:
         final = np.array(Image.fromarray(final).rotate(tilt, expand=True, fillcolor=255))
     with canvas, st.container(key="preview"):
@@ -208,9 +303,12 @@ def reader(st):
         right.image(final, width="stretch")
         left.caption(f"{img.shape[1]} × {img.shape[0]} px   ·   RGB")
         right.caption(f"{final.shape[1]} × {final.shape[0]} px   ·   {preset}")
-        st.download_button("Save enhanced page", cv2.imencode(".png",final)[1].tobytes(),
+        if note:
+            st.caption(note)
+        png = cv2.imencode(".png", final)[1].tobytes()
+        st.download_button("Save enhanced page", png,
                            "enhanced.png","image/png",icon=":material/download:",width="stretch")
-    key = (name, lang, preset, frame, align, crop, turns, tilt, noise, amount)
+    key = (name, lang, preset, frame, choice, crop, turns, tilt, noise, amount)
     if run:
         try:
             with st.spinner("Reading the original and enhanced pages..."):
@@ -221,6 +319,11 @@ def reader(st):
     if result and result[0] == key:
         with st.container(key="text"):
             st.markdown('<span class="label">03 &nbsp; EXTRACTED TEXT</span>', unsafe_allow_html=True)
+            from io import BytesIO
+            from zipfile import ZipFile
+            bundle = BytesIO()
+            archive = ZipFile(bundle, "w")
+            archive.writestr("enhanced.png", png)
             for col, label, output in zip(st.columns(2), ["Original","Enhanced"], result[1:]):
                 text, score = output
                 col.caption(f"{len(text.split())} words   ·   Confidence {score:.2f} / 100")
@@ -228,6 +331,10 @@ def reader(st):
                     col.warning("No text found. Try another filter or language.")
                 edited = col.text_area(label, text, height=240, key=str(key)+label)
                 col.download_button("Save "+label.lower()+" text", edited, label+".txt","text/plain")
+                archive.writestr(label + ".txt", edited)
+            archive.close()
+            st.download_button("Download page and both texts", bundle.getvalue(), "PageLab.zip", "application/zip",
+                               icon=":material/folder_zip:", width="stretch")
     with st.expander("See the processing steps"):
         labels = ["Reading area","Lighting","Smoothing","Sharpening","Threshold"]
         stage = st.selectbox("Step",labels)
@@ -250,7 +357,7 @@ def show_results(st):
     scores = pd.read_csv("scores.csv")
     errors = pd.read_csv("errors.csv")
     st.subheader("Book scans")
-    st.caption("Confidence covers 103 scans. Error rates use 12 checked transcripts.")
+    st.caption(f"Confidence covers {len(scores)} scans. Error rates use {len(errors)} checked transcripts.")
     a, b, c = st.columns(3)
     a.metric("Scans", len(scores))
     b.metric("Original confidence", f"{scores.raw_conf.mean():.2f}")
@@ -260,6 +367,8 @@ def show_results(st):
         raw = errors["raw_" + unit + "_edits"].sum() / count
         final = errors["final_" + unit + "_edits"].sum() / count
         st.write(f"{label} error rate: {raw:.2%} → {final:.2%}")
+    st.caption("Lower error rates are better. Illustrations can add false words. Check both readings.")
+    st.download_button("Download edit counts", errors.to_csv(index=False), "errors.csv", "text/csv")
     with st.expander("All 103 scans"):
         st.dataframe(scores, hide_index=True)
     if Path("raw/camera.csv").exists():
@@ -271,10 +380,23 @@ def web_app():
     import streamlit as st
     st.set_page_config(page_title="PageLab · Document Studio", layout="wide", page_icon="📖")
     st.html(style + banner)
-    view = st.segmented_control("Workspace", ["Studio", "Ink test", "Results"], default="Studio",
+    view = st.segmented_control("Workspace", ["Studio", "Ink test", "Print pattern", "Results"], default="Studio",
                                 label_visibility="collapsed", width="stretch")
     if view == "Ink test":
         ink_test(st)
+    elif view == "Print pattern":
+        st.subheader("Repeated patterns in print")
+        st.write("A narrow filter reduces one pair of peaks in a scanned illustration.")
+        name = st.selectbox("Illustration", list(peaks))
+        radius = st.slider("Filter width", 2, 12, 6)
+        a, b = filter_print(name, radius)
+        for col, image, label in zip(st.columns(2), [a, b], ["Original", "Filtered"]):
+            peak = peak_view(image, name)
+            col.metric(label + " peak magnitude", f"{peak[32,32]:,.0f}")
+            col.image(np.clip(peak / 200000, 0, 1), caption="Frequency detail", width=210)
+            col.image(image, width="stretch")
+        st.caption("The change is subtle. A smaller peak does not prove better OCR.")
+        st.download_button("Save filtered crop", cv2.imencode(".png", b)[1].tobytes(), name+".png", "image/png")
     elif view == "Results":
         show_results(st)
     else:
