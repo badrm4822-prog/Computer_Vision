@@ -1,21 +1,13 @@
-# PageLab
+# PageLab | Streamlit update
 
-This is the website package. It contains four example scans, five DIBCO samples and the saved measurements. Use the full project folder to run the notebook on all 103 pages.
+For the existing Computer_Vision repository, copy these files into the root of main. Merge raw with the current raw directory. Keep the existing .github/workflows/publish.yml. Do not edit the generated branch.
 
-## Deploy once
+1. Upload the contents of this folder, including PageLab.ipynb, to main. Do not upload the ZIP or an extra parent directory.
+2. Commit. Check Build Streamlit from notebook under Actions.
+3. Open the existing Streamlit link once the build succeeds. The deployment should point to streamlit and app.py. Reload the page if necessary.
 
-1. Create a new GitHub repository with a main branch. Use GitHub Desktop to clone it.
-2. Copy the contents of this folder into the repository root. Include .github/workflows/publish.yml. Check that PageLab.ipynb and requirements.txt are at the top level.
-3. Commit and push to main. Open Actions in GitHub. Wait for Build Streamlit from notebook to finish.
-4. Open https://share.streamlit.io and select Create app. Connect GitHub. Select the repository, branch streamlit and main file app.py. Choose Python 3.12 in Advanced settings.
-5. Click Deploy. Open Share and check viewer access. Test the URL in a private browser window before sharing.
+This small update expects the existing DIBCO2009 directory, scores.csv, errors.csv, packages.txt, requirements.txt and workflow. Use the full study folder for Jupyter. The GitHub branch holds a sample gallery, while the study folder has all scans.
 
-The workflow needs permission to write to the streamlit branch. Use a new repository and leave that branch for generated files only. The workflow runs on pushes to main. It copies the notebook cells tagged app in order and adds the startup call. It does not execute notebook outputs.
+Use Upload to select a photo or Camera to take one. The first frame of an animated or multipage image is used. When a file is selected, it replaces the sample. Remove it to return to the gallery. Select Extract text and scroll to the editable results. The image and both texts can be saved. Uploaded images are sent to the running app for processing. This app does not write uploads to disk.
 
-## Update
-
-Keep the app tags when editing shared functions. Replace PageLab.ipynb on main and push. Check the Actions tab. The streamlit branch updates when the exported code or data changes. Notebook-only examples do not change the web app.
-
-If the workflow file was skipped by browser upload, use Add file, Create new file on GitHub. Enter .github/workflows/publish.yml and paste the included YAML. Commit to main. If Actions is disabled or branch writes are blocked, ask the repository owner to enable the workflow.
-
-Source scans come from https://archive.org/details/alicesadventures1901carr and https://archive.org/details/aliceinwonderlan00gersrich. DIBCO samples come from https://users.iit.demokritos.gr/~bgat/DIBCO2009/benchmark/.
+The four camera images come from Matt Zucker, https://github.com/mzucker/page_dewarp/tree/master/example_input . See raw/LICENSE.txt. Scans come from https://archive.org/details/alicesadventures1901carr and https://archive.org/details/aliceinwonderlan00gersrich. Ink masks come from https://users.iit.demokritos.gr/~bgat/DIBCO2009/benchmark/.
