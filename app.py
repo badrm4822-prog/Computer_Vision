@@ -5,57 +5,6 @@ import pandas as pd
 import pytesseract
 from PIL import Image, ImageOps
 
-# Top left, top right, bottom right, bottom left as fractions of the page.
-corners = {
-    "boston_cooking_a.jpg": [[.16,.04],[.89,.00],[.89,.97],[.15,.91]],
-    "boston_cooking_b.jpg": [[.12,.00],[.86,.085],[.86,.95],[.12,.99]],
-    "linguistics_thesis_a.jpg": [[.10,.023],[.95,.06],[.94,.96],[.09,.975]],
-    "linguistics_thesis_b.jpg": [[.04,.01],[.87,.08],[.85,.95],[.04,1]]
-}
-
-def straighten(gray, points):
-    h, w = gray.shape
-    src = np.float32(points) * np.float32([w, h])
-    width = int(np.linalg.norm(src[1] - src[0]))
-    height = int(np.linalg.norm(src[3] - src[0]))
-    dst = np.float32([[0,0], [width-1,0], [width-1,height-1], [0,height-1]])
-    matrix = cv2.getPerspectiveTransform(src, dst)
-    return cv2.warpPerspective(gray, matrix, (width, height), borderValue=255)
-
-def fix_light(page, method="Book", scale=245):
-    if method == "Shadows":
-        kernel = np.ones((31, 31), np.uint8)
-        paper = cv2.morphologyEx(page, cv2.MORPH_CLOSE, kernel)
-    else:
-        paper = cv2.GaussianBlur(page, (51, 51), 0)
-    return cv2.divide(page, np.maximum(paper, 1), scale=scale)
-
-def smooth(image, method):
-    if method == "Median":
-        return cv2.medianBlur(image, 3)
-    if method == "Gaussian":
-        return cv2.GaussianBlur(image, (3, 3), 0)
-    return image
-
-def sharpen(image, amount=0.5):
-    blur = cv2.GaussianBlur(image, (5, 5), 1.5)
-    sharp = cv2.addWeighted(image, 1 + amount, blur, -amount, 0)
-    if sharp.shape[1] < 1100:
-        sharp = cv2.resize(sharp, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
-    return sharp
-
-def threshold(gray, method):
-    if method == "Adaptive":
-        return cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
-                                     cv2.THRESH_BINARY, 35, 12)
-    if method == "Clean paper":
-        gray = fix_light(gray, "Shadows", scale=255)
-    if method == "Grayscale":
-        return gray
-    # Book and Shadows both use Otsu.
-    _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    return binary
-
 import os
 import shutil
 
@@ -80,42 +29,89 @@ def read_text(image, lang="eng"):
     score = round(sum(scores) / len(scores), 2) if scores else 0
     return text, score
 
-def reading_area(img, frame=False, margin=0, photo=""):
-    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
-    if photo in corners:
-        return straighten(gray, corners[photo])
+# Top left, top right, bottom right, bottom left as fractions of the page.
+corners = {
+    "boston_cooking_a.jpg": [[.16,.04],[.89,.00],[.89,.97],[.15,.91]],
+    "boston_cooking_b.jpg": [[.12,.00],[.86,.085],[.86,.95],[.12,.99]],
+    "linguistics_thesis_a.jpg": [[.10,.023],[.95,.06],[.94,.96],[.09,.975]],
+    "linguistics_thesis_b.jpg": [[.04,.01],[.87,.08],[.85,.95],[.04,1]]
+}
+
+def straighten(gray, points):
     h, w = gray.shape
-    if frame:
-        gray = img[:, :, 0]
-        x, y = int(w * 0.09), int(h * 0.11)
-    else:
-        x, y = int(w * margin / 100), int(h * margin / 100)
-    return gray[y:h-y, x:w-x]
+    src = np.float32(points) * np.float32([w, h])
+    width = int(np.linalg.norm(src[1] - src[0]))
+    height = int(np.linalg.norm(src[3] - src[0]))
+    dst = np.float32([[0,0], [width-1,0], [width-1,height-1], [0,height-1]])
+    matrix = cv2.getPerspectiveTransform(src, dst)
+    return cv2.warpPerspective(gray, matrix, (width, height), borderValue=255)
 
 def enhance(img, preset="Book", frame=False, margin=0, noise="None", strength=0.5, photo=""):
-    area = reading_area(img, frame, margin, photo)
-    light = fix_light(area, preset)
-    clean = smooth(light, noise)
-    sharp = sharpen(clean, strength)
-    final = threshold(sharp, preset)
+    # Select the reading area.
+    gray = img
+    if img.ndim == 3:
+        gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    h, w = gray.shape
+    x, y = int(w * margin / 100), int(h * margin / 100)
+    if frame:
+        if img.ndim == 3:
+            gray = img[:, :, 0]
+        x, y = int(w * 0.09), int(h * 0.11)
+    area = gray[y:h-y, x:w-x]
+    if photo in corners:
+        area = straighten(gray, corners[photo])
+
+    # Light stops here to preserve thin strokes.
+    if preset == "Light":
+        return [area]
+
+    # Correct the background.
+    if preset == "Shadows":
+        paper = cv2.morphologyEx(area, cv2.MORPH_CLOSE, np.ones((31, 31), np.uint8))
+    else:
+        paper = cv2.GaussianBlur(area, (51, 51), 0)
+    light = cv2.divide(area, np.maximum(paper, 1), scale=245)
+
+    # Smooth and sharpen.
+    clean = light
+    if noise == "Median":
+        clean = cv2.medianBlur(light, 3)
+    if noise == "Gaussian":
+        clean = cv2.GaussianBlur(light, (3, 3), 0)
+
+    blur = cv2.GaussianBlur(clean, (5, 5), 1.5)
+    sharp = cv2.addWeighted(clean, 1 + strength, blur, -strength, 0)
+    if sharp.shape[1] < 1100:
+        sharp = cv2.resize(sharp, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+
+    # Choose the output.
+    if preset == "Adaptive":
+        final = cv2.adaptiveThreshold(sharp, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                      cv2.THRESH_BINARY, 35, 12)
+    elif preset == "Grayscale":
+        final = sharp
+    else:
+        _, final = cv2.threshold(sharp, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     return area, light, clean, sharp, final
 
-def error_rates(errors, unit):
-    total = errors[unit + "s"].sum()
-    before = errors["raw_" + unit + "_edits"].sum()
-    after = errors["final_" + unit + "_edits"].sum()
-    return before / total, after / total
-
-def ink_sample(name):
+def ink_test(name):
     scan = np.array(Image.open(f"DIBCO2009/{name}.bmp").convert("L"))
-    mask = np.array(Image.open(f"DIBCO2009/{name}.tiff").convert("L"))
-    return scan, mask
+    target = np.array(Image.open(f"DIBCO2009/{name}.tiff").convert("L"))
+    _, otsu = cv2.threshold(scan, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    adaptive = cv2.adaptiveThreshold(scan, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                     cv2.THRESH_BINARY, 35, 12)
+    paper = cv2.morphologyEx(scan, cv2.MORPH_CLOSE, np.ones((31, 31), np.uint8))
+    light = cv2.divide(scan, np.maximum(paper, 1), scale=255)
+    _, clean = cv2.threshold(light, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
-def ink_f1(image, target):
-    ink = image < 128
+    masks = {"Otsu": otsu, "Adaptive": adaptive, "Clean paper": clean}
+    scores = {}
     reference = target < 128
-    common = np.sum(ink & reference)
-    return 2 * common / (ink.sum() + reference.sum())
+    for method, image in masks.items():
+        ink = image < 128
+        common = np.sum(ink & reference)
+        scores[method] = 2 * common / (ink.sum() + reference.sum())
+    return scan, target, masks, scores
 
 def find_page(gray):
     # Find a large, bright four-sided page inside the photo.
@@ -123,7 +119,7 @@ def find_page(gray):
     scale = 700 / max(h, w)
     small = cv2.resize(gray, None, fx=scale, fy=scale)
     blur = cv2.GaussianBlur(small, (9, 9), 0)
-    mask = threshold(blur, "Otsu")
+    _, mask = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((17, 17), np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     if not contours:
@@ -138,7 +134,11 @@ def find_page(gray):
     points = np.roll(points, -start, axis=0)
     return points[[0,3,2,1]] / [mask.shape[1], mask.shape[0]]
 
-def deskew(gray):
+def auto_align(gray):
+    points = find_page(gray)
+    found = points is not None
+    if found:
+        gray = straighten(gray, points)
     # A horizontal line of text makes a strong peak in the row sums.
     h, w = gray.shape
     scale = min(1, 800 / max(h, w))
@@ -160,17 +160,10 @@ def deskew(gray):
         if score > best_score:
             best_angle, best_score = angle, score
     if abs(best_angle) < 0.5 or abs(best_angle) == 10:
-        return gray, 0
+        return gray, 0, found
     rotated = Image.fromarray(gray).rotate(float(best_angle), resample=Image.Resampling.BICUBIC,
                                            expand=True, fillcolor=255)
-    return np.array(rotated), float(best_angle)
-
-def auto_align(gray):
-    points = find_page(gray)
-    if points is not None:
-        gray = straighten(gray, points)
-    page, angle = deskew(gray)
-    return page, angle, points is not None
+    return np.array(rotated), float(best_angle), found
 
 # Offsets from the center of each cropped spectrum.
 peaks = {"B0077": (374, 250), "B0085": (366, 236)}
@@ -243,21 +236,21 @@ banner = """
 </div>
 """
 
-def choose_page(st):
+def open_page(st):
     mode = st.radio("Source", ["Upload", "Camera"], horizontal=True, label_visibility="collapsed")
     if mode == "Camera":
         file = st.camera_input("Take a photo")
     else:
         file = st.file_uploader("Upload a page", label_visibility="collapsed",
                                 type=["jpg","jpeg","png","bmp","tif","tiff","webp","gif","jfif"])
-    if file is not None:
-        return file, file.file_id, True
-    samples = pd.read_csv("raw/samples.csv", index_col="label")
-    label = st.selectbox("Try a sample", samples.index)
-    name = samples.loc[label, "file"]
-    return Path("raw", name), name, False
-
-def load_image(source):
+    if file is None:
+        samples = pd.read_csv("raw/samples.csv", index_col="label")
+        label = st.selectbox("Try a sample", samples.index)
+        name = samples.loc[label, "file"]
+        source = Path("raw", name)
+    else:
+        name = file.file_id
+        source = file
     picture = ImageOps.exif_transpose(Image.open(source))
     if min(picture.size) < 32 or picture.width * picture.height > 40000000:
         raise ValueError("Choose a page with at least 32 pixels per side and up to 40 MP.")
@@ -266,24 +259,7 @@ def load_image(source):
         rgba = picture.convert("RGBA")
         picture = Image.new("RGB", rgba.size, "white")
         picture.paste(rgba, mask=rgba.getchannel("A"))
-    return np.array(picture.convert("RGB"))
-
-def preview(st, img, final, preset, note):
-    with st.container(key="preview"):
-        st.markdown('<span class="label">02 &nbsp; PAGE PREVIEW</span>', unsafe_allow_html=True)
-        left, right = st.columns(2)
-        left.markdown("**Original**")
-        right.markdown("**Enhanced**")
-        left.image(img, width="stretch")
-        right.image(final, width="stretch")
-        left.caption(f"{img.shape[1]} × {img.shape[0]} px   ·   RGB")
-        right.caption(f"{final.shape[1]} × {final.shape[0]} px   ·   {preset}")
-        if note:
-            st.caption(note)
-        png = cv2.imencode(".png", final)[1].tobytes()
-        st.download_button("Save enhanced page", png,
-                           "enhanced.png","image/png",icon=":material/download:",width="stretch")
-    return png
+    return np.array(picture.convert("RGB")), name, file is not None
 
 def show_text(st, key, png, result):
     with st.container(key="text"):
@@ -309,9 +285,8 @@ def reader(st):
     controls, canvas = st.columns([1, 2.2], gap="medium")
     with controls, st.container(key="tools"):
         st.markdown('<span class="label">01 &nbsp; INPUT</span>', unsafe_allow_html=True)
-        source, name, uploaded = choose_page(st)
         try:
-            img = load_image(source)
+            img, name, uploaded = open_page(st)
         except (OSError, ValueError, Image.DecompressionBombError):
             st.error("Use a valid image up to 40 MP with at least 32 pixels per side.")
             return
@@ -319,8 +294,10 @@ def reader(st):
         photo = name in corners
         languages = {"English":"eng", "Arabic":"ara", "English + Arabic":"eng+ara"}
         lang = languages[st.selectbox("Text language", list(languages))]
-        preset = st.selectbox("Page filter", ["Book","Shadows","Adaptive","Grayscale"],
+        preset = st.selectbox("Page filter", ["Book","Shadows","Adaptive","Grayscale","Light"],
                               index=int(photo or uploaded), key="filter"+name)
+        if preset == "Light":
+            st.caption("Crop and grayscale only. Smoothing and sharpening are off.")
         options = ["Auto", "Off", "Sample corners"] if photo else ["Auto", "Off"]
         default = "Sample corners" if photo else "Off"
         if uploaded:
@@ -332,8 +309,8 @@ def reader(st):
             crop = st.slider("Trim each edge (%)", 0, 15, 0 if uploaded or photo else 1, disabled=align or frame, key="crop"+name)
             turns = st.selectbox("Rotate left", [0,90,180,270], index=int(name=="linguistics_thesis_b.jpg"),key="turn"+name)
             tilt = st.slider("Fine rotation", -12.0, 12.0, 0.0, 0.25, key="tilt"+name)
-            noise = st.selectbox("Smoothing", ["None","Gaussian","Median"], index=int(photo), key="noise"+name)
-            amount = st.slider("Sharpening", 0.0, 1.5, 0.5, 0.1)
+            noise = st.selectbox("Smoothing", ["None","Gaussian","Median"], index=int(photo), disabled=preset == "Light", key="noise"+name)
+            amount = st.slider("Sharpening", 0.0, 1.5, 0.5, 0.1, disabled=preset == "Light")
         run = st.button("Extract text", type="primary", icon=":material/document_scanner:", width="stretch")
 
     work = img
@@ -346,7 +323,7 @@ def reader(st):
         gray, angle, found = auto_align(gray)
         note = "Page corners detected." if found else "No clear outline. Kept the full view."
         note += f" Rotation {angle:+.2f}°. Choose Off if text is clipped."
-        work = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        work = gray
 
     stages = enhance(work, preset, frame, crop, noise, amount, name if align else "")
     final = stages[-1]
@@ -354,54 +331,37 @@ def reader(st):
         final = np.rot90(final, turns // 90).copy()
     if tilt:
         final = np.array(Image.fromarray(final).rotate(tilt, expand=True, fillcolor=255))
-    with canvas:
-        png = preview(st, img, final, preset, note)
+    with canvas, st.container(key="preview"):
+        st.markdown('<span class="label">02 &nbsp; PAGE PREVIEW</span>', unsafe_allow_html=True)
+        left, right = st.columns(2)
+        left.markdown("**Original**")
+        right.markdown("**Enhanced**")
+        left.image(img, width="stretch")
+        right.image(final, width="stretch")
+        left.caption(f"{img.shape[1]} × {img.shape[0]} px   ·   RGB")
+        right.caption(f"{final.shape[1]} × {final.shape[0]} px   ·   {preset}")
+        if note:
+            st.caption(note)
+        png = cv2.imencode(".png", final)[1].tobytes()
+        st.download_button("Save enhanced page", png,
+                           "enhanced.png","image/png",icon=":material/download:",width="stretch")
+
     key = (name, lang, preset, frame, choice, crop, turns, tilt, noise, amount)
     if run:
         try:
             with st.spinner("Reading the original and enhanced pages..."):
                 st.session_state.reading = (key, read_text(img,lang), read_text(final,lang))
         except (OSError,RuntimeError) as error:
+            st.session_state.pop("reading", None)
             st.error("Check Tesseract and the selected language. " + str(error))
     result = st.session_state.get("reading")
     if result and result[0] == key:
         show_text(st, key, png, result)
     with st.expander("See the processing steps"):
-        labels = ["Reading area", "Lighting", "Smoothing", "Sharpening", "Output"]
+        labels = ["Output"] if preset == "Light" else ["Reading area", "Lighting", "Smoothing", "Sharpening", "Output"]
         stage = st.selectbox("Step",labels)
         image = final if stage == "Output" else stages[labels.index(stage)]
         st.image(image, width="stretch")
-
-def ink_test(st):
-    st.subheader("DIBCO 2009 · Ink separation")
-    st.caption("Compare each mask with the reference. A higher F1 means better overlap.")
-    name = st.selectbox("Printed sample", ["P01","P02","P03","P04","P05"], index=3)
-    scan, target = ink_sample(name)
-    st.image(scan, caption="Original", width="stretch")
-    for method in ["Otsu","Adaptive","Clean paper"]:
-        result = threshold(scan, method)
-        score = ink_f1(result, target)
-        st.image(result, caption=f"{method}  ·  F1 {score:.4f}", width="stretch")
-    st.image(target, caption="Reference",width="stretch")
-
-def show_results(st):
-    scores = pd.read_csv("scores.csv")
-    errors = pd.read_csv("errors.csv")
-    st.subheader("Book scans")
-    st.caption(f"Confidence covers {len(scores)} scans. Error rates use {len(errors)} checked transcripts.")
-    a, b, c = st.columns(3)
-    a.metric("Scans", len(scores))
-    b.metric("Original confidence", f"{scores.raw_conf.mean():.2f}")
-    c.metric("Enhanced confidence", f"{scores.final_conf.mean():.2f}")
-    for unit, label in [("char","Character"), ("word","Word")]:
-        raw, final = error_rates(errors, unit)
-        st.write(f"{label} error rate: {raw:.2%} → {final:.2%}")
-    st.caption("Lower error rates are better. Illustrations can add false words. Check both readings.")
-    st.download_button("Download edit counts", errors.to_csv(index=False), "errors.csv", "text/csv")
-    with st.expander("All 103 scans"):
-        st.dataframe(scores, hide_index=True)
-    st.subheader("Camera photos")
-    st.dataframe(pd.read_csv("raw/camera.csv"), hide_index=True)
 
 def web_app():
     import streamlit as st
@@ -410,7 +370,13 @@ def web_app():
     view = st.segmented_control("Workspace", ["Studio", "Ink test", "Print pattern", "Results"], default="Studio",
                                 label_visibility="collapsed", width="stretch")
     if view == "Ink test":
-        ink_test(st)
+        st.subheader("DIBCO 2009 · Ink separation")
+        name = st.selectbox("Printed sample", ["P01","P02","P03","P04","P05"], index=3)
+        scan, target, masks, scores = ink_test(name)
+        st.image(scan, caption="Original")
+        for method, image in masks.items():
+            st.image(image, caption=f"{method} · F1 {scores[method]:.4f}")
+        st.image(target, caption="Reference")
     elif view == "Print pattern":
         st.subheader("Repeated patterns in print")
         st.write("A narrow filter reduces one pair of peaks in a scanned illustration.")
@@ -425,7 +391,26 @@ def web_app():
         st.caption("The change is subtle. A smaller peak does not prove better OCR.")
         st.download_button("Save filtered crop", cv2.imencode(".png", b)[1].tobytes(), name+".png", "image/png")
     elif view == "Results":
-        show_results(st)
+        scores = pd.read_csv("scores.csv")
+        errors = pd.read_csv("errors.csv")
+        trial = pd.read_csv("raw/light.csv")
+        st.subheader("Book scans")
+        st.caption(f"Confidence on {len(scores)} scans. Error rates on {len(errors)} checked pages.")
+        left, right = st.columns(2)
+        left.metric("Original confidence", round(scores.raw_conf.mean(), 2))
+        right.metric("Enhanced confidence", round(scores.final_conf.mean(), 2))
+        for unit in ["char", "word"]:
+            total = errors[unit + "s"].sum()
+            raw = errors["raw_" + unit + "_edits"].sum() / total
+            full = errors["final_" + unit + "_edits"].sum() / total
+            light = trial[unit + "_edits"].sum() / total
+            st.write(f"{unit.title()} error rate · Original {raw:.2%} · Full {full:.2%} · Light {light:.2%}")
+        st.caption("Lower is better. Light kept more fine detail on this sample.")
+        st.download_button("Download edit counts", errors.merge(trial, on="page").to_csv(index=False), "errors.csv", "text/csv")
+        with st.expander("All scans"):
+            st.dataframe(scores, hide_index=True)
+        st.subheader("Camera photos")
+        st.dataframe(pd.read_csv("raw/camera.csv"), hide_index=True)
     else:
         reader(st)
 
