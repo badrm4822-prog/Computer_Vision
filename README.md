@@ -1,6 +1,6 @@
 # PageLab | Streamlit update
 
-For the existing Computer_Vision repository, copy these files into the root of main. Merge raw with the current raw directory. Keep the existing .github/workflows/publish.yml. Do not edit the generated branch.
+For the existing Computer_Vision repository, copy these files into the root of main. Merge raw with the current raw directory. Include raw/samples.csv and raw/texture. Keep the existing .github/workflows/publish.yml. Do not edit the generated branch.
 
 1. Upload the contents of this folder, including PageLab.ipynb, to main. Do not upload the ZIP or an extra parent directory.
 2. Commit. Check Build Streamlit from notebook under Actions.
