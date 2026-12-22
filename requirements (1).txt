@@ -1,0 +1,11 @@
+# Python dependencies for PageLab Studio (Streamlit) and the research notebook.
+# Install with: python -m pip install -r requirements.txt
+
+streamlit>=1.49,<2.0
+opencv-python-headless>=4.10,<6.0
+numpy>=1.26.4,<3.0
+pandas>=2.2.3,<4.0
+Pillow>=10.4,<13.0
+pytesseract>=0.3.13,<0.4
+matplotlib>=3.8,<4.0
+rapidfuzz>=3.9,<5.0
