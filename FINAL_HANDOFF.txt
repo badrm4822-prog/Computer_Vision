@@ -1,0 +1,15 @@
+PAGELAB FINAL HANDOFF
+
+Main OCR dataset: 107 images (103 scanned book pages + 4 supplementary camera photos).
+SmartDoc: 3 real video frames + 3 rectified derivatives; supplementary geometry only, not in OCR metrics.
+Synthetic degradation examples: 12; not counted as real images.
+
+Measured CER: 2.04% -> 1.11%
+Measured WER: 2.68% -> 2.37%
+Light CER/WER: 0.88% / 1.47% (exploratory, same reference subset).
+DIBCO mean F1: Otsu 0.9127; Adaptive 0.8201; Clean paper 0.9347.
+
+Run: python validate_project.py
+Run app: streamlit run app.py
+Notebook: PageLab.ipynb
+Report: Report.pdf

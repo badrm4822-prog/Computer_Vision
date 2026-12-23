@@ -1,0 +1,46 @@
+{
+  "project": "PageLab",
+  "build_date": "2026-12-23",
+  "dataset_counts": {
+    "book_scans": 103,
+    "camera_photos": 4,
+    "main_ocr_sources": 107,
+    "verified_ocr_references": 24,
+    "synthetic_degradations": 12,
+    "dibco_pages": 5,
+    "smartdoc_original_frames": 3,
+    "smartdoc_rectified_derivatives": 3
+  },
+  "metrics": {
+    "char_raw": 0.02035308669740245,
+    "char_full": 0.011076127291127853,
+    "char_light": 0.00877094343865962,
+    "word_raw": 0.026821005081874648,
+    "word_full": 0.023715415019762844,
+    "word_light": 0.014680971202710334
+  },
+  "confidence": {
+    "book_raw": 91.40359223300972,
+    "book_enhanced": 90.81339805825242,
+    "camera_raw": 83.535,
+    "camera_enhanced": 83.7125
+  },
+  "dibco_mean_f1": {
+    "otsu": 0.9126586169913422,
+    "adaptive": 0.8201245472037945,
+    "clean_paper": 0.9346925930321737
+  },
+  "automatic_page_quad_detection": {
+    "detected": 2,
+    "tested": 4
+  },
+  "notes": [
+    "The primary OCR corpus contains 103 scanned book pages and 4 supplementary camera photographs (107 total).",
+    "The 103 scanned book pages alone meet the assignment minimum of 100 physically scanned book pages.",
+    "The 3 SmartDoc frames are real camera-video frames used only for supplementary known-corner perspective demonstrations; they are excluded from OCR corpus counts and CER/WER.",
+    "The 12 degradation examples are synthetic controlled stress tests and are not counted as real images.",
+    "CER/WER are measured on 24 manually verified English reference pages.",
+    "The Light preset is exploratory and uses the same 24-page reference subset, not a held-out test set.",
+    "Tesseract mean confidence is a supporting signal, not an OCR accuracy metric."
+  ]
+}

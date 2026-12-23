@@ -1,38 +1,98 @@
-# %pip install -r requirements.txt
+"""PageLab — standalone Streamlit interface.
+
+Run from the project root:
+    streamlit run app.py
+
+The app works with uploaded images even when optional project benchmark folders are absent.
+For OCR, install the Tesseract executable and the selected language data (eng / ara).
+"""
+from __future__ import annotations
+
+import os
+import shutil
+from io import BytesIO
 from pathlib import Path
+from zipfile import ZipFile
+
 import cv2
 import numpy as np
 import pandas as pd
 import pytesseract
 from PIL import Image, ImageOps
 
-import os
-import shutil
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
-exe = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
-if not shutil.which("tesseract") and exe.exists():
-    pytesseract.pytesseract.tesseract_cmd = str(exe)
-_ = os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
-def read_text(image, lang="eng"):
-    ocr_img = image
-    if ocr_img.ndim == 2 and ocr_img.shape[1] < 1100:
-        ocr_img = cv2.resize(ocr_img, None, fx=1.5, fy=1.5, interpolation=cv2.INTER_CUBIC)
+def configure_tesseract():
+    """Find Tesseract on Windows, Linux, macOS, or a hosted Streamlit server."""
+    candidates = [
+        os.environ.get("TESSERACT_CMD"),
+        shutil.which("tesseract"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            pytesseract.pytesseract.tesseract_cmd = str(Path(candidate))
+            return str(Path(candidate))
+    return None
+
+
+TESSERACT_CMD = configure_tesseract()
+
+
+def get_ocr_languages():
+    if not TESSERACT_CMD:
+        return set()
+    try:
+        return set(pytesseract.get_languages(config=""))
+    except (OSError, RuntimeError):
+        return set()
+
+
+def read_text(image, lang="eng", target_width=None):
+    """Extract text and mean word confidence using Tesseract PSM 3."""
+    if not TESSERACT_CMD:
+        raise RuntimeError("Tesseract OCR is not installed or not on PATH.")
+    if image.ndim == 3:
+        if image.shape[2] == 4:
+            image = image[:, :, :3]
+        ocr_img = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
+    else:
+        ocr_img = image.copy()
+    if ocr_img.dtype != np.uint8:
+        ocr_img = np.clip(ocr_img, 0, 255).astype(np.uint8)
+    if target_width is None:
+        target_width = ocr_img.shape[1]
+    if ocr_img.shape[1] != target_width:
+        scale = target_width / ocr_img.shape[1]
+        size = (target_width, max(1, int(round(ocr_img.shape[0] * scale))))
+        interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
+        ocr_img = cv2.resize(ocr_img, size, interpolation=interpolation)
     data = pytesseract.image_to_data(
-        ocr_img, lang=lang, config="--psm 3",
-        output_type=pytesseract.Output.DICT, timeout=90
+        ocr_img,
+        lang=lang,
+        config="--psm 3",
+        output_type=pytesseract.Output.DICT,
+        timeout=90,
     )
     lines = {}
-    scores = []
+    confidences = []
     for i, word in enumerate(data["text"]):
         if word.strip():
             key = (data["block_num"][i], data["par_num"][i], data["line_num"][i])
             lines.setdefault(key, []).append(word.strip())
-            scores.append(float(data["conf"][i]))
-
+            try:
+                confidence = float(data["conf"][i])
+                if confidence >= 0:
+                    confidences.append(confidence)
+            except (ValueError, TypeError):
+                pass
     text = "\n".join(" ".join(line) for line in lines.values())
-    score = round(sum(scores) / len(scores), 2) if scores else 0
+    score = round(float(np.mean(confidences)), 2) if confidences else 0.0
     return text, score
+
+
 
 # Top-left, top-right, bottom-right, bottom-left corners as normalized image fractions.
 corners = {
@@ -40,6 +100,9 @@ corners = {
     "boston_cooking_b.jpg": [[0.12, 0.00], [0.86, 0.085], [0.86, 0.95], [0.12, 0.99]],
     "linguistics_thesis_a.jpg": [[0.10, 0.023], [0.95, 0.06], [0.94, 0.96], [0.09, 0.975]],
     "linguistics_thesis_b.jpg": [[0.04, 0.01], [0.87, 0.08], [0.85, 0.95], [0.04, 1.00]],
+    'smartdoc_examples/datasheet001_frame001_original.jpg': [[0.384051, 0.186466], [0.614953, 0.184377], [0.65574, 0.73328], [0.373242, 0.745934]],
+    'smartdoc_examples/letter001_frame001_original.jpg': [[0.363698, 0.207379], [0.587036, 0.208933], [0.633797, 0.740059], [0.366582, 0.760988]],
+    'smartdoc_examples/magazine001_frame001_original.jpg': [[0.377833, 0.265339], [0.579151, 0.230405], [0.581781, 0.714229], [0.335088, 0.730235]],
 }
 
 def straighten(img_gray, points):
@@ -111,28 +174,6 @@ def enhance(img, preset="Book", frame=False, margin=0, noise="None", strength=0.
 
     return roi, light_img, clean_img, sharp_img, output_img
 
-def ink_test(name):
-    scan_gray = np.array(Image.open(f"DIBCO2009/{name}.bmp").convert("L"))
-    gt_mask = np.array(Image.open(f"DIBCO2009/{name}.tiff").convert("L"))
-
-    _, binary_otsu = cv2.threshold(scan_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-    binary_adap = cv2.adaptiveThreshold(
-        scan_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 12
-    )
-
-    close_kernel = np.ones((31, 31), dtype=np.uint8)
-    paper_bg = cv2.morphologyEx(scan_gray, cv2.MORPH_CLOSE, close_kernel)
-    norm_light = cv2.divide(scan_gray, np.maximum(paper_bg, 1), scale=255)
-    _, binary_clean = cv2.threshold(norm_light, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-
-    masks = {"Otsu": binary_otsu, "Adaptive": binary_adap, "Clean paper": binary_clean}
-    scores = {}
-    reference = gt_mask < 128
-    for method, mask_img in masks.items():
-        ink = mask_img < 128
-        common = np.sum(ink & reference)
-        scores[method] = 2 * common / (ink.sum() + reference.sum())
-    return scan_gray, gt_mask, masks, scores
 
 def find_page(img_gray):
     h, w = img_gray.shape
@@ -191,6 +232,29 @@ def auto_align(img_gray):
         best_angle, resample=Image.Resampling.BICUBIC, expand=True, fillcolor=255
     )
     return np.array(rotated), best_angle, found
+
+def ink_test(name):
+    scan_gray = np.array(Image.open(f"DIBCO2009/{name}.bmp").convert("L"))
+    gt_mask = np.array(Image.open(f"DIBCO2009/{name}.tiff").convert("L"))
+
+    _, binary_otsu = cv2.threshold(scan_gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    binary_adap = cv2.adaptiveThreshold(
+        scan_gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 35, 12
+    )
+
+    close_kernel = np.ones((31, 31), dtype=np.uint8)
+    paper_bg = cv2.morphologyEx(scan_gray, cv2.MORPH_CLOSE, close_kernel)
+    norm_light = cv2.divide(scan_gray, np.maximum(paper_bg, 1), scale=255)
+    _, binary_clean = cv2.threshold(norm_light, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    masks = {"Otsu": binary_otsu, "Adaptive": binary_adap, "Clean paper": binary_clean}
+    scores = {}
+    reference = gt_mask < 128
+    for method, mask_img in masks.items():
+        ink = mask_img < 128
+        common = np.sum(ink & reference)
+        scores[method] = 2 * common / (ink.sum() + reference.sum())
+    return scan_gray, gt_mask, masks, scores
 
 # Conjugate impulse offsets (dx, dy) from the centered DC component.
 peaks = {"B0077": (374, 250), "B0085": (366, 236)}
@@ -825,21 +889,21 @@ div[role="dialog"] {
 """
 
 def open_page(st):
-    from io import BytesIO
-
+    """Get an uploaded image, a camera capture, or an optional bundled sample."""
     @st.dialog("Take a photo", on_dismiss="rerun")
     def camera_dialog():
         shot = st.camera_input("Camera", label_visibility="collapsed")
         if shot is not None:
             st.session_state.cam_bytes = shot.getvalue()
-            st.session_state.cam_id = shot.file_id
+            st.session_state.cam_id = "camera_capture.png"
             st.rerun()
 
     up_col, cam_col = st.columns([4.3, 1], gap="small", vertical_alignment="top")
     with up_col:
         uploaded_file = st.file_uploader(
-            "Upload a page", label_visibility="collapsed",
-            type=["jpg","jpeg","png","bmp","tif","tiff","webp","gif","jfif"]
+            "Upload a page",
+            label_visibility="collapsed",
+            type=["jpg", "jpeg", "png", "bmp", "tif", "tiff", "webp", "jfif"],
         )
     with cam_col, st.container(key="cam_box"):
         if st.button("", icon=":material/photo_camera:", help="Take a photo", width="stretch"):
@@ -848,7 +912,7 @@ def open_page(st):
     if uploaded_file is not None:
         st.session_state.pop("cam_bytes", None)
         st.session_state.pop("cam_id", None)
-        name = uploaded_file.file_id
+        name = uploaded_file.name
         source = uploaded_file
         has_custom = True
     elif "cam_bytes" in st.session_state:
@@ -856,25 +920,47 @@ def open_page(st):
             st.session_state.pop("cam_bytes", None)
             st.session_state.pop("cam_id", None)
             st.rerun()
-        name = st.session_state.get("cam_id", "camera_capture")
+        name = st.session_state.get("cam_id", "camera_capture.png")
         source = BytesIO(st.session_state["cam_bytes"])
         has_custom = True
     else:
-        samples = pd.read_csv("raw/samples.csv", index_col="label")
+        sample_file = Path("raw/samples.csv")
+        if not sample_file.exists():
+            st.info("Upload an image or take a photo to begin. Bundled samples are optional.")
+            return None
+        try:
+            samples = pd.read_csv(sample_file, index_col="label")
+            if "file" not in samples.columns or samples.empty:
+                raise ValueError("raw/samples.csv must contain 'label' and 'file' columns.")
+        except Exception as error:
+            st.error(f"Could not read bundled sample list: {error}")
+            return None
         label = st.selectbox("Try a sample", samples.index)
-        name = samples.loc[label, "file"]
-        source = Path("raw", name)
+        name = str(samples.loc[label, "file"])
+        # Samples may live in raw/ or in a supplementary project folder.
+        source = Path(name)
+        if not source.is_file():
+            source = Path("raw") / name
+        if not source.is_file():
+            st.error(f"Sample image not found: {source}")
+            return None
         has_custom = False
 
-    picture = ImageOps.exif_transpose(Image.open(source))
-    if min(picture.size) < 32 or picture.width * picture.height > 40000000:
-        raise ValueError("Choose a page with at least 32 pixels per side and up to 40 MP.")
-    picture.thumbnail((2500,2500))
-    if "A" in picture.getbands() or "transparency" in picture.info:
-        rgba = picture.convert("RGBA")
-        picture = Image.new("RGB", rgba.size, "white")
-        picture.paste(rgba, mask=rgba.getchannel("A"))
-    return np.array(picture.convert("RGB")), name, has_custom
+    try:
+        picture = ImageOps.exif_transpose(Image.open(source))
+        if min(picture.size) < 32 or picture.width * picture.height > 40_000_000:
+            raise ValueError("Choose a page with at least 32 pixels per side and up to 40 MP.")
+        picture.thumbnail((2500, 2500))
+        if "A" in picture.getbands() or "transparency" in picture.info:
+            rgba = picture.convert("RGBA")
+            flattened = Image.new("RGB", rgba.size, "white")
+            flattened.paste(rgba, mask=rgba.getchannel("A"))
+            picture = flattened
+        return np.array(picture.convert("RGB")), name, has_custom
+    except (OSError, ValueError, Image.DecompressionBombError) as error:
+        st.error(f"Could not open this image: {error}")
+        return None
+
 
 def show_text(st, key, png, result):
     with st.container(key="text"):
@@ -885,60 +971,107 @@ def show_text(st, key, png, result):
             '</div>',
             unsafe_allow_html=True,
         )
-        from io import BytesIO
-        from zipfile import ZipFile
         bundle = BytesIO()
-        archive = ZipFile(bundle, "w")
-        archive.writestr("enhanced.png", png)
-        for col, label, output in zip(st.columns(2, gap="medium"), ["Original","Enhanced"], result[1:]):
-            text, score = output
-            col.caption(f"{len(text.split())} words   ·   Confidence {score:.2f} / 100")
-            if not text:
-                col.warning("No text found. Try another filter or language.")
-            edited = col.text_area(label, text, height=240, key=str(key)+label)
-            col.download_button("Save "+label.lower()+" text", edited, label+".txt","text/plain", width="stretch")
-            archive.writestr(label + ".txt", edited)
-        archive.close()
-        st.download_button("Download page and both texts", bundle.getvalue(), "PageLab.zip", "application/zip",
-                           type="primary", icon=":material/folder_zip:", width="stretch")
+        with ZipFile(bundle, "w") as archive:
+            archive.writestr("enhanced.png", png)
+            for col, label, output in zip(
+                st.columns(2, gap="medium"), ["Original", "Enhanced"], result[1:]
+            ):
+                text, score = output
+                col.caption(f"{len(text.split())} words   ·   Confidence {score:.2f} / 100")
+                if not text:
+                    col.warning("No text found. Try another filter or language.")
+                edited = col.text_area(label, text, height=240, key=str(key) + label)
+                col.download_button(
+                    "Save " + label.lower() + " text",
+                    edited,
+                    label + ".txt",
+                    "text/plain",
+                    width="stretch",
+                )
+                archive.writestr(label + ".txt", edited)
+        st.download_button(
+            "Download page and both texts",
+            bundle.getvalue(),
+            "PageLab.zip",
+            "application/zip",
+            type="primary",
+            icon=":material/folder_zip:",
+            width="stretch",
+        )
+
 
 def reader(st):
     controls, canvas = st.columns([1.18, 3.1], gap="medium")
     with controls, st.container(key="tools"):
-        try:
-            img, name, uploaded = open_page(st)
-        except (OSError, ValueError, Image.DecompressionBombError):
-            st.error("Use a valid image up to 40 MP with at least 32 pixels per side.")
+        selected = open_page(st)
+        if selected is None:
             return
+        img, name, uploaded = selected
 
         photo = name in corners
-        languages = {"English":"eng", "Arabic":"ara", "English + Arabic":"eng+ara"}
-        lang = languages[st.selectbox("Text language", list(languages))]
-        preset = st.selectbox("Page filter", ["Book","Shadows","Adaptive","Grayscale","Light"],
-                              index=int(photo or uploaded), key="filter"+name)
+        installed = get_ocr_languages()
+        languages = {"English": "eng"}
+        if "ara" in installed:
+            languages["Arabic"] = "ara"
+        if "ara" in installed and "eng" in installed:
+            languages["English + Arabic"] = "eng+ara"
+        lang_label = st.selectbox("Text language", list(languages))
+        lang = languages[lang_label]
+        if not TESSERACT_CMD:
+            st.warning("Tesseract OCR was not found. Install Tesseract and restart the app to enable text extraction.")
+        elif lang not in installed and lang != "eng+ara":
+            st.warning(f"The selected language data ({lang}) is not installed.")
+
+        preset = st.selectbox(
+            "Page filter",
+            ["Book", "Shadows", "Adaptive", "Grayscale", "Light"],
+            index=int(photo or uploaded),
+            key="filter_" + name,
+        )
 
         options = ["Auto", "Off", "Sample corners"] if photo else ["Auto", "Off"]
         default = "Sample corners" if photo else "Off"
         if uploaded:
             default = "Auto"
-        choice = st.selectbox("Alignment", options, index=options.index(default), key="align"+name)
+        choice = st.selectbox(
+            "Alignment", options, index=options.index(default), key="align_" + name
+        )
         align = choice == "Sample corners"
 
         with st.expander("Fine adjustments"):
             r1_a, r1_b = st.columns([0.82, 1.18], gap="small")
-            turns = r1_a.selectbox("Rotate", [0,90,180,270], index=int(name=="linguistics_thesis_b.jpg"), key="turn"+name)
-            noise = r1_b.selectbox("Smoothing", ["None","Gaussian","Median"], index=int(photo), disabled=preset == "Light", key="noise"+name)
-
+            turns = r1_a.selectbox(
+                "Rotate", [0, 90, 180, 270],
+                index=int(name == "linguistics_thesis_b.jpg"),
+                key="turn_" + name,
+            )
+            noise = r1_b.selectbox(
+                "Smoothing", ["None", "Gaussian", "Median"],
+                index=int(photo), disabled=preset == "Light", key="noise_" + name,
+            )
             r2_a, r2_b = st.columns([1.05, 1], gap="small", vertical_alignment="center")
-            frame = r2_b.checkbox("Red frame", value=name.startswith("B") and not uploaded, key="frame"+name)
-            crop = r2_a.slider("Trim (%)", 0, 15, 0 if (uploaded or photo or name.startswith("B")) else 1, key="crop"+name)
-
+            frame = r2_b.checkbox(
+                "Red frame", value=name.startswith("B") and not uploaded,
+                key="frame_" + name,
+            )
+            crop = r2_a.slider(
+                "Trim (%)", 0, 15,
+                0 if (uploaded or photo or name.startswith("B")) else 1,
+                key="crop_" + name,
+            )
             r3_a, r3_b = st.columns(2, gap="small")
-            tilt = r3_a.slider("Tilt (°)", -12.0, 12.0, 0.0, 0.25, key="tilt"+name)
-            amount = r3_b.slider("Sharpen", 0.0, 1.5, 0.5, 0.1, disabled=preset == "Light")
+            tilt = r3_a.slider("Tilt (°)", -12.0, 12.0, 0.0, 0.25, key="tilt_" + name)
+            amount = r3_b.slider(
+                "Sharpen", 0.0, 1.5, 0.5, 0.1,
+                disabled=preset == "Light", key="amount_" + name,
+            )
 
         act_run, act_save = st.columns([1.12, 1], gap="small")
-        run = act_run.button("Extract text", type="primary", icon=":material/document_scanner:", width="stretch")
+        run = act_run.button(
+            "Extract text", type="primary", icon=":material/document_scanner:",
+            width="stretch", disabled=not bool(TESSERACT_CMD),
+        )
         save_slot = act_save.empty()
 
     work = img
@@ -960,55 +1093,64 @@ def reader(st):
     if tilt:
         final = np.array(Image.fromarray(final).rotate(tilt, expand=True, fillcolor=255))
 
-    png = cv2.imencode(".png", final)[1].tobytes()
+    encoded = cv2.imencode(".png", final)
+    if not encoded[0]:
+        st.error("Could not encode the enhanced image.")
+        return
+    png = encoded[1].tobytes()
     save_slot.download_button(
         "Save page", png, "enhanced.png", "image/png",
-        icon=":material/download:", width="stretch"
+        icon=":material/download:", width="stretch",
     )
 
     with canvas:
         with st.container(key="preview"):
             left, right = st.columns(2, gap="medium")
-            left.markdown('<div class="stage-bar"><span class="stage-heading"><span class="stage-dot"></span>Original</span></div>', unsafe_allow_html=True)
-            right.markdown('<div class="stage-bar"><span class="stage-heading"><span class="stage-dot"></span>Enhanced</span></div>', unsafe_allow_html=True)
+            left.markdown(
+                '<div class="stage-bar"><span class="stage-heading"><span class="stage-dot"></span>Original</span></div>',
+                unsafe_allow_html=True,
+            )
+            right.markdown(
+                '<div class="stage-bar"><span class="stage-heading"><span class="stage-dot"></span>Enhanced</span></div>',
+                unsafe_allow_html=True,
+            )
             left.image(img, width="stretch")
             right.image(final, width="stretch")
             left.caption(f"{img.shape[1]} × {img.shape[0]} px   ·   RGB")
             right_meta = f"{final.shape[1]} × {final.shape[0]} px   ·   {preset}"
             if note:
-                right_meta += f"   ·   {note}"
+                right_meta += "   ·   " + note
             right.caption(right_meta)
 
         key = (name, lang, preset, frame, choice, crop, turns, tilt, noise, amount)
         if run:
             try:
                 with st.spinner("Reading the original and enhanced pages..."):
-                    st.session_state.reading = (key, read_text(img,lang), read_text(final,lang))
-            except (OSError,RuntimeError) as error:
-                stem = Path(name).stem
-                raw_file = Path("results", stem + "_raw.txt")
-                fin_file = Path("results", stem + "_final.txt")
-                if not uploaded and raw_file.exists() and fin_file.exists():
-                    all_sc = pd.concat([pd.read_csv("scores.csv"), pd.read_csv("raw/camera.csv")], ignore_index=True)
-                    row_sc = all_sc[all_sc["page"] == name]
-                    rc = float(row_sc["raw_conf"].iloc[0]) if len(row_sc) else 0.0
-                    fc = float(row_sc["final_conf"].iloc[0]) if len(row_sc) else 0.0
-                    st.session_state.reading = (key, (raw_file.read_text(encoding="utf8"), rc), (fin_file.read_text(encoding="utf8"), fc))
-                else:
-                    st.session_state.pop("reading", None)
-                    st.error("Check Tesseract and the selected language. " + str(error))
+                    target_width = img.shape[1]
+                    original_result = read_text(img, lang, target_width)
+                    enhanced_result = read_text(final, lang, target_width)
+                    st.session_state.reading = (key, original_result, enhanced_result)
+            except (OSError, RuntimeError, pytesseract.TesseractError) as error:
+                st.session_state.pop("reading", None)
+                st.error("OCR could not run. Check the Tesseract executable and selected language data. " + str(error))
+
         result = st.session_state.get("reading")
         if result and result[0] == key:
             show_text(st, key, png, result)
 
         with st.expander("See the processing steps"):
-            labels = ["Output"] if preset == "Light" else ["Reading area", "Lighting", "Smoothing", "Sharpening", "Output"]
-            stage = st.selectbox("Step",labels)
-            image = final if stage == "Output" else stages[labels.index(stage)]
+            labels = ["Output"] if preset == "Light" else [
+                "Reading area", "Lighting", "Smoothing", "Sharpening", "Output"
+            ]
+            stage = st.selectbox("Step", labels)
+            stage_index = labels.index(stage)
+            image = final if stage == "Output" else stages[stage_index]
             st.image(image, width="stretch")
+
 
 def web_app():
     import streamlit as st
+
     st.set_page_config(page_title="PageLab · Document Studio", layout="wide", page_icon="📖")
     st.html(style)
 
@@ -1029,10 +1171,20 @@ def web_app():
             '</div>',
             unsafe_allow_html=True,
         )
+
+    views = ["Studio"]
+    dibco_dir = Path("DIBCO2009")
+    if all((dibco_dir / f"P{i:02d}.bmp").is_file() and (dibco_dir / f"P{i:02d}.tiff").is_file() for i in range(1, 6)):
+        views.append("Ink test")
+    texture_dir = Path("raw/texture")
+    if all((texture_dir / f"{name}.jpg").is_file() for name in ["B0077", "B0085"]):
+        views.append("Print pattern")
+    if all(Path(p).is_file() for p in ["scores.csv", "errors.csv", "raw/light.csv", "raw/camera.csv"]):
+        views.append("Results")
+
     with c_nav:
         view = st.segmented_control(
-            "Workspace", ["Studio", "Ink test", "Print pattern", "Results"],
-            default="Studio", label_visibility="collapsed", width="stretch"
+            "Workspace", views, default="Studio", label_visibility="collapsed", width="stretch"
         )
         if view is None:
             view = "Studio"
@@ -1046,7 +1198,7 @@ def web_app():
                 '</div>',
                 unsafe_allow_html=True,
             )
-            name = st.selectbox("Printed sample", ["P01","P02","P03","P04","P05"], index=3)
+            name = st.selectbox("Printed sample", [f"P{i:02d}" for i in range(1, 6)], index=3)
             scan, target, masks, scores = ink_test(name)
             c1, c2 = st.columns(2, gap="medium")
             c1.image(scan, caption="Original", width="stretch")
@@ -1055,6 +1207,7 @@ def web_app():
             for col, (method, image) in zip(mcols, masks.items()):
                 col.metric(method, f"F1 {scores[method]:.4f}")
                 col.image(image, width="stretch")
+
     elif view == "Print pattern":
         with st.container(key="bench"):
             st.markdown(
@@ -1064,46 +1217,75 @@ def web_app():
                 '</div>',
                 unsafe_allow_html=True,
             )
-            st.write("A narrow filter reduces one pair of peaks in a scanned illustration.")
+            st.write("A narrow Gaussian notch filter reduces a pair of periodic peaks in a scanned illustration.")
             name = st.selectbox("Illustration", list(peaks))
             radius = st.slider("Filter width", 2, 12, 6)
-            a, b = filter_print(name, radius)
-            for col, image, label in zip(st.columns(2, gap="medium"), [a, b], ["Original", "Filtered"]):
+            original, filtered = filter_print(name, radius)
+            for col, image, label in zip(
+                st.columns(2, gap="medium"), [original, filtered], ["Original", "Filtered"]
+            ):
                 peak = peak_view(image, name)
-                col.metric(label + " peak magnitude", f"{peak[32,32]:,.0f}")
+                col.metric(label + " peak magnitude", f"{peak[32, 32]:,.0f}")
                 col.image(np.clip(peak / 200000, 0, 1), caption="Frequency detail", width=210)
                 col.image(image, width="stretch")
-            st.caption("The change is subtle. A smaller peak does not prove better OCR.")
-            st.download_button("Save filtered crop", cv2.imencode(".png", b)[1].tobytes(), name+".png", "image/png")
+            st.caption("The change is subtle. A smaller frequency peak alone does not prove better OCR.")
+            encoded = cv2.imencode(".png", filtered)[1].tobytes()
+            st.download_button("Save filtered crop", encoded, name + ".png", "image/png")
+
     elif view == "Results":
         scores = pd.read_csv("scores.csv")
         errors = pd.read_csv("errors.csv")
         trial = pd.read_csv("raw/light.csv")
+        camera = pd.read_csv("raw/camera.csv")
         with st.container(key="text"):
             st.markdown(
                 '<div class="card-header">'
                 '<h3 class="card-serif-title">Dataset <em>Evaluation</em></h3>'
-                f'<span class="gold-badge">{len(scores)} Scans</span>'
+                f'<span class="gold-badge">{len(scores)} Book Scans</span>'
                 '</div>',
                 unsafe_allow_html=True,
             )
-            st.caption(f"Confidence on {len(scores)} scans. Error rates on {len(errors)} checked pages.")
+            st.caption(
+                f"Confidence on {len(scores)} book scans. CER/WER on {len(errors)} verified reference pages."
+            )
             left, right = st.columns(2, gap="medium")
-            left.metric("Original confidence", round(scores.raw_conf.mean(), 2))
-            right.metric("Enhanced confidence", round(scores.final_conf.mean(), 2))
+            left.metric("Original confidence", f"{scores.raw_conf.mean():.2f}")
+            right.metric("Enhanced confidence", f"{scores.final_conf.mean():.2f}")
+            if not camera.empty:
+                st.caption(
+                    f"Camera photos: {len(camera)} · Mean confidence {camera.raw_conf.mean():.2f} → {camera.final_conf.mean():.2f}"
+                )
             for unit in ["char", "word"]:
                 total = errors[unit + "s"].sum()
-                raw = errors["raw_" + unit + "_edits"].sum() / total
-                full = errors["final_" + unit + "_edits"].sum() / total
-                light = trial[unit + "_edits"].sum() / total
-                st.write(f"{unit.title()} error rate · Original {raw:.2%} · Full {full:.2%} · Light {light:.2%}")
-            st.caption("Lower is better. Light kept more fine detail on this sample.")
-            st.download_button("Download edit counts", errors.merge(trial, on="page").to_csv(index=False), "errors.csv", "text/csv")
-            with st.expander("All scans"):
+                if total <= 0:
+                    continue
+                raw_rate = errors["raw_" + unit + "_edits"].sum() / total
+                full_rate = errors["final_" + unit + "_edits"].sum() / total
+                light_rate = trial[unit + "_edits"].sum() / total
+                st.write(
+                    f"{unit.title()} error rate · Original {raw_rate:.2%} · Full pipeline {full_rate:.2%} · Light {light_rate:.2%}"
+                )
+            st.caption("Lower CER/WER is better. The Light result applies only to the verified reference subset.")
+            st.download_button(
+                "Download edit counts",
+                errors.merge(trial, on="page").to_csv(index=False),
+                "errors_and_light.csv",
+                "text/csv",
+            )
+            with st.expander("All book scans"):
                 st.dataframe(scores, hide_index=True, width="stretch")
             st.subheader("Camera photos")
-            st.dataframe(pd.read_csv("raw/camera.csv"), hide_index=True, width="stretch")
+            st.dataframe(camera, hide_index=True, width="stretch")
     else:
         reader(st)
 
-web_app()
+    st.markdown(
+        '<div style="text-align:center;color:#7C786D;font-size:.72rem;padding:1.2rem 0 0.4rem;">'
+        'PAGELAB STUDIO · DOCUMENT ENHANCEMENT & OCR'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+
+if __name__ == "__main__":
+    web_app()
