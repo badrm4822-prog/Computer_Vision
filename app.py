@@ -1,3 +1,7 @@
+# PageLab Streamlit app
+# GUI source: PageLab(2).ipynb, Section 14 — Streamlit
+# Generated from the notebook's code cells tagged 'app'.
+
 # %pip install -r requirements.txt
 from pathlib import Path
 import cv2
@@ -1106,4 +1110,5 @@ def web_app():
     else:
         reader(st)
 
+# Launch the same GUI defined in the notebook.
 web_app()
