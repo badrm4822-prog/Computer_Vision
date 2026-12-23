@@ -1,9 +1,3 @@
-# PageLab deployment entry point
-# GUI source: PageLab(3).ipynb — Section 14: Streamlit
-# The application cells below are extracted in their original notebook order.
-# This build marker is printed to deployment logs only; it does not change the GUI.
-print("PAGE_LAB_GUI_BUILD=PageLab(3)_Exact_Notebook_GUI_2026-12-23")
-
 # %pip install -r requirements.txt
 from pathlib import Path
 import cv2
