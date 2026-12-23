@@ -9,37 +9,49 @@ from PIL import Image, ImageOps
 import os
 import shutil
 
-exe = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
-if not shutil.which("tesseract") and exe.exists():
-    pytesseract.pytesseract.tesseract_cmd = str(exe)
-_ = os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")
+
+def configure_tesseract():
+    """Find Tesseract on Windows, Linux, macOS, or a hosted Streamlit server."""
+    candidates = [
+        os.environ.get("TESSERACT_CMD"),
+        shutil.which("tesseract"),
+        r"C:\Program Files\Tesseract-OCR\tesseract.exe",
+        r"C:\Program Files (x86)\Tesseract-OCR\tesseract.exe",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            pytesseract.pytesseract.tesseract_cmd = str(Path(candidate))
+            return str(Path(candidate))
+    return None
+
+TESSERACT_CMD = configure_tesseract()
+print("Tesseract executable:", TESSERACT_CMD or "Not found")
+
 
 def read_text(image, lang="eng", target_width=None):
-    """Use the same grayscale, sizing, and confidence rules as the notebook."""
+    """Read text at a chosen width; use the original page width for fair before/after OCR."""
+    if not TESSERACT_CMD:
+        raise RuntimeError("Tesseract OCR is not installed or not on PATH.")
     if image.ndim == 3:
         if image.shape[2] == 4:
             image = image[:, :, :3]
         ocr_img = cv2.cvtColor(image, cv2.COLOR_RGB2GRAY)
     else:
         ocr_img = image.copy()
-
     if ocr_img.dtype != np.uint8:
         ocr_img = np.clip(ocr_img, 0, 255).astype(np.uint8)
-
     if target_width is None:
         target_width = ocr_img.shape[1]
-
     if ocr_img.shape[1] != target_width:
         scale = target_width / ocr_img.shape[1]
         size = (target_width, max(1, int(round(ocr_img.shape[0] * scale))))
         interpolation = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
         ocr_img = cv2.resize(ocr_img, size, interpolation=interpolation)
-
     data = pytesseract.image_to_data(
         ocr_img, lang=lang, config="--psm 3",
         output_type=pytesseract.Output.DICT, timeout=60
     )
-
     lines = {}
     scores = []
     for i, word in enumerate(data["text"]):
@@ -52,10 +64,10 @@ def read_text(image, lang="eng", target_width=None):
                     scores.append(confidence)
             except (ValueError, TypeError):
                 pass
-
     text = "\n".join(" ".join(line) for line in lines.values())
     score = round(sum(scores) / len(scores), 2) if scores else 0
     return text, score
+
 
 # Top-left, top-right, bottom-right, bottom-left corners as normalized image fractions.
 corners = {
@@ -63,6 +75,9 @@ corners = {
     "boston_cooking_b.jpg": [[0.12, 0.00], [0.86, 0.085], [0.86, 0.95], [0.12, 0.99]],
     "linguistics_thesis_a.jpg": [[0.10, 0.023], [0.95, 0.06], [0.94, 0.96], [0.09, 0.975]],
     "linguistics_thesis_b.jpg": [[0.04, 0.01], [0.87, 0.08], [0.85, 0.95], [0.04, 1.00]],
+    'smartdoc_examples/datasheet001_frame001_original.jpg': [[0.384051, 0.186466], [0.614953, 0.184377], [0.65574, 0.73328], [0.373242, 0.745934]],
+    'smartdoc_examples/letter001_frame001_original.jpg': [[0.363698, 0.207379], [0.587036, 0.208933], [0.633797, 0.740059], [0.366582, 0.760988]],
+    'smartdoc_examples/magazine001_frame001_original.jpg': [[0.377833, 0.265339], [0.579151, 0.230405], [0.581781, 0.714229], [0.335088, 0.730235]],
 }
 
 def straighten(img_gray, points):
@@ -73,6 +88,7 @@ def straighten(img_gray, points):
     dst_pts = np.float32([[0, 0], [width - 1, 0], [width - 1, height - 1], [0, height - 1]])
     M_persp = cv2.getPerspectiveTransform(src_pts, dst_pts)
     return cv2.warpPerspective(img_gray, M_persp, (width, height), borderValue=255)
+
 
 def enhance(img, preset="Book", frame=False, margin=0, noise="None", strength=0.5, photo=""):
     # 1. Color plane / grayscale conversion & ROI matrix slicing
@@ -133,6 +149,7 @@ def enhance(img, preset="Book", frame=False, margin=0, noise="None", strength=0.
         _, output_img = cv2.threshold(sharp_img, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     return roi, light_img, clean_img, sharp_img, output_img
+
 
 def ink_test(name):
     scan_gray = np.array(Image.open(f"DIBCO2009/{name}.bmp").convert("L"))
@@ -885,8 +902,12 @@ def open_page(st):
     else:
         samples = pd.read_csv("raw/samples.csv", index_col="label")
         label = st.selectbox("Try a sample", samples.index)
-        name = samples.loc[label, "file"]
-        source = Path("raw", name)
+        name = str(samples.loc[label, "file"])
+        source = Path(name)
+        if not source.is_file():
+            source = Path("raw") / name
+        if not source.is_file():
+            raise FileNotFoundError(f"Sample image not found: {source}")
         has_custom = False
 
     picture = ImageOps.exif_transpose(Image.open(source))
@@ -898,6 +919,7 @@ def open_page(st):
         picture = Image.new("RGB", rgba.size, "white")
         picture.paste(rgba, mask=rgba.getchannel("A"))
     return np.array(picture.convert("RGB")), name, has_custom
+
 
 def show_text(st, key, png, result):
     with st.container(key="text"):
@@ -1006,13 +1028,8 @@ def reader(st):
         if run:
             try:
                 with st.spinner("Reading the original and enhanced pages..."):
-                    # Keep raw and enhanced OCR at the same page width, matching the notebook evaluation.
                     target_width = img.shape[1]
-                    st.session_state.reading = (
-                        key,
-                        read_text(img, lang, target_width=target_width),
-                        read_text(final, lang, target_width=target_width),
-                    )
+                    st.session_state.reading = (key, read_text(img,lang,target_width), read_text(final,lang,target_width))
             except (OSError,RuntimeError) as error:
                 stem = Path(name).stem
                 raw_file = Path("results", stem + "_raw.txt")
